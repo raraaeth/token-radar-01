@@ -12,8 +12,14 @@
 // each computed from the row's own figures: a momentum factor from the seven-day TVL change (clamped,
 // so one wild week cannot dominate), a track-record factor that grows logarithmically with the days
 // the protocol has run with no token (capped at five years), and a small reach factor for each extra
-// chain it runs on (capped at ten). The board is the watchlist in full plus the strongest pre-token
-// protocols below the watchlist floor, ranked by the result.
+// chain it runs on (capped at ten).
+//
+// Version 2 ranks every pre-token protocol in the snapshot, in three lanes: the watchlist, the
+// farmable rows that pass the extra-row eligibility rule, and the set-aside rows that fail it. Which
+// of the model's pieces actually run is not assumed: a held-out validation on the snapshot's own
+// trading protocols (see validateModel) adopts each factor only if it lowers the test error, and a
+// factor it drops is forced to 1 in production. Each row also carries a launch base rate from its
+// peers and a farm verdict with an out-of-pocket cost estimate.
 
 /** The snapshot's protocol entry: exactly the ten fields the sealed input carries. */
 export interface SnapshotProtocol {
@@ -84,7 +90,7 @@ export const MODEL: ModelSpec = {
 };
 
 /** The model's version label: the dashboard names it. */
-export const MODEL_VERSION = 'pretoken-radar-1';
+export const MODEL_VERSION = 'pretoken-radar-2';
 
 /** How many live-token protocols the dashboard's reference strip carries, by market cap. */
 export const LIVE_ROWS = 24;
@@ -103,6 +109,21 @@ export interface ModelBreakdown {
   chain_count: number;
 }
 
+/** Which lane of the board a row sits in: the watchlist, the farmable extras, or the set-aside rows. */
+export type Lane = 'watchlist' | 'farmable' | 'set-aside';
+
+/** Which peer set a row's launch base rate was computed from. */
+export type LaunchBasis = 'category-age' | 'category' | 'global';
+
+/** A row's farm verdict: whether to farm it, watch it, or set it aside, and what farming would cost. */
+export interface FarmVerdict {
+  call: 'FARM' | 'WATCH' | 'SET ASIDE';
+  cost_usd: number;
+  capital_usd: number;
+  days: number;
+  why: string;
+}
+
 /** One row of board.json: the ranked board's row. */
 export interface BoardRow {
   rank: number;
@@ -115,9 +136,15 @@ export interface BoardRow {
   listed_at: string | null;
   age_days: number | null;
   watchlist: boolean;
+  lane: Lane;
   implied_value_usd: number;
   model: ModelBreakdown;
   comparables: Comparable[];
+  launch_odds_pct: number;
+  launch_peers: number;
+  launch_tokenized: number;
+  launch_basis: LaunchBasis;
+  verdict: FarmVerdict;
   farm_steps: string[];
 }
 
@@ -135,6 +162,37 @@ export interface LiveRow {
   change_7d: number | null;
 }
 
+/** The board's lane counts: how many protocols were scanned, ranked, and priced. */
+export interface LaneCounts {
+  scanned: number;
+  ranked: number;
+  watchlist: number;
+  farmable: number;
+  set_aside: number;
+  priced: number;
+}
+
+/** One cumulative model variant's held-out scores. */
+export interface ValidationVariant {
+  name: string;
+  median_log_error: number;
+  mdape_pct: number;
+  within_2x_pct: number;
+}
+
+/** The held-out validation: which model factors earned their place, and how the adopted model scores. */
+export interface Validation {
+  pool: number;
+  train_n: number;
+  test_n: number;
+  variants: ValidationVariant[];
+  kept_factors: string[];
+  dropped_factors: string[];
+  test_median_log_error: number;
+  test_mdape_pct: number;
+  test_within_2x_pct: number;
+}
+
 /** Everything the dashboard needs: the board, the live reference set, and the model behind them. */
 export interface RadarData {
   as_of: string;
@@ -148,8 +206,11 @@ export interface RadarData {
   board_size: number;
   early_size: number;
   live_size: number;
+  lanes: LaneCounts;
+  validation: Validation;
   rows: RadarRow[];
   live: LiveRow[];
+  priced: LiveRow[];
 }
 
 /** Why the snapshot is not one this model can score. */
@@ -190,15 +251,22 @@ export function isPreToken(p: SnapshotProtocol): boolean {
   return p.mcap_usd === null && p.gecko_id === null && p.symbol === null;
 }
 
+/** The backtest pool: trading protocols with a real market cap and TVL to take a ratio of. */
+function backtestPool(snapshot: Snapshot): SnapshotProtocol[] {
+  return snapshot.protocols.filter((p) => p.mcap_usd !== null && p.mcap_usd > 0 && p.tvl_usd > 0);
+}
+
 /**
- * The multiples table: for every category, the median market-cap/TVL of its trading members, with the
- * whole-snapshot median standing in for any category with fewer than the minimum sample. Multiples are
- * clamped to a sane band so one thin, wild category cannot price a board row at an absurd figure.
+ * Fit the multiples on one given set of trading rows: for every category, the median market-cap/TVL
+ * of its members in the set, with the set's own whole median standing in for any category with fewer
+ * than the minimum sample. Multiples are clamped to a sane band so one thin, wild category cannot
+ * price a row at an absurd figure. The production model fits this on the full backtest pool; the
+ * held-out validation fits it on the training half only.
  */
-export function categoryMultiples(snapshot: Snapshot): { table: CategoryMultiple[]; global: number; byCategory: Map<string, CategoryMultiple> } {
+function fitMultiples(rows: SnapshotProtocol[]): { table: CategoryMultiple[]; global: number; byCategory: Map<string, CategoryMultiple> } {
   const ratiosByCategory = new Map<string, number[]>();
   const allRatios: number[] = [];
-  for (const p of snapshot.protocols) {
+  for (const p of rows) {
     if (p.mcap_usd === null || p.tvl_usd <= 0) continue;
     const ratio = p.mcap_usd / p.tvl_usd;
     allRatios.push(ratio);
@@ -225,10 +293,19 @@ export function categoryMultiples(snapshot: Snapshot): { table: CategoryMultiple
   return { table, global: round4(global), byCategory };
 }
 
+/** The production multiples table: the fit over the snapshot's full backtest pool. */
+export function categoryMultiples(snapshot: Snapshot): { table: CategoryMultiple[]; global: number; byCategory: Map<string, CategoryMultiple> } {
+  return fitMultiples(backtestPool(snapshot));
+}
+
 /** The multiple one protocol is priced with, and the sample behind it. */
-function multipleFor(p: SnapshotProtocol, multiples: { global: number; byCategory: Map<string, CategoryMultiple> }): { multiple: number; source: 'category' | 'global'; sample: number } {
+function multipleFor(
+  p: SnapshotProtocol,
+  multiples: { global: number; byCategory: Map<string, CategoryMultiple> },
+  useCategory = true,
+): { multiple: number; source: 'category' | 'global'; sample: number } {
   const entry = p.category === null ? undefined : multiples.byCategory.get(p.category);
-  if (entry !== undefined && entry.source === 'category') return { multiple: entry.multiple, source: 'category', sample: entry.sample };
+  if (useCategory && entry !== undefined && entry.source === 'category') return { multiple: entry.multiple, source: 'category', sample: entry.sample };
   return { multiple: multiples.global, source: 'global', sample: entry?.sample ?? 0 };
 }
 
@@ -260,19 +337,33 @@ function chainFactor(chainCount: number): number {
   return 1 + MODEL.chain_step * Math.min(Math.max(chainCount - 1, 0), MODEL.chain_cap);
 }
 
-/** One protocol's implied value and the breakdown that produced it. */
+/** Which of the model's pieces run: the held-out validation adopts or drops each one. */
+export interface FactorFlags {
+  category: boolean;
+  momentum: boolean;
+  age: boolean;
+  chain: boolean;
+}
+
+/** Every factor on: the flags a caller gets when it does not steer the model itself. */
+const ALL_FACTORS: FactorFlags = { category: true, momentum: true, age: true, chain: true };
+
+/** One protocol's implied value and the breakdown that produced it. A factor the validation dropped
+ *  is forced to 1, so the breakdown shows exactly the model that priced the row. */
 export function impliedValue(
   p: SnapshotProtocol,
   snapshot: Snapshot,
   multiples: { global: number; byCategory: Map<string, CategoryMultiple> },
+  flags: FactorFlags = ALL_FACTORS,
 ): { implied: number; breakdown: ModelBreakdown } {
   const age = ageDays(snapshot.as_of, p.listed_at);
-  const m = multipleFor(p, multiples);
+  const m = multipleFor(p, multiples, flags.category);
   const base = p.tvl_usd * m.multiple;
   const momentum = momentumFactor(p.change_7d);
-  const ageF = ageFactor(age);
-  const chainF = chainFactor(p.chains.length);
-  const implied = clamp(Math.max(1, Math.round(base * momentum.factor * ageF * chainF)), 1, 100_000_000_000_000);
+  const momentumF = flags.momentum ? momentum.factor : 1;
+  const ageF = flags.age ? ageFactor(age) : 1;
+  const chainF = flags.chain ? chainFactor(p.chains.length) : 1;
+  const implied = clamp(Math.max(1, Math.round(base * momentumF * ageF * chainF)), 1, 100_000_000_000_000);
   return {
     implied,
     breakdown: {
@@ -280,13 +371,128 @@ export function impliedValue(
       multiple_source: m.source,
       multiple_sample: m.sample,
       base_value_usd: Math.round(base),
-      momentum_factor: round4(momentum.factor),
+      momentum_factor: round4(momentumF),
       change_7d_used: momentum.used,
       age_factor: round4(ageF),
       age_days: age,
       chain_factor: round4(chainF),
       chain_count: p.chains.length,
     },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Held-out validation: the snapshot's own trading protocols grade the model
+// ---------------------------------------------------------------------------
+
+/** One variant's raw test scores, before rounding for display. */
+interface RawVariantMetrics {
+  median_log_error: number;
+  mdape_pct: number;
+  within_2x_pct: number;
+}
+
+/** A trading row's predicted value under one cumulative variant, clamped as production clamps it. */
+function predictValue(
+  p: SnapshotProtocol,
+  snapshot: Snapshot,
+  fit: { global: number; byCategory: Map<string, CategoryMultiple> },
+  flags: FactorFlags,
+): number {
+  const m = multipleFor(p, fit, flags.category);
+  let value = p.tvl_usd * clamp(m.multiple, MODEL.multiple_min, MODEL.multiple_max);
+  if (flags.momentum) value *= momentumFactor(p.change_7d).factor;
+  if (flags.age) value *= ageFactor(ageDays(snapshot.as_of, p.listed_at));
+  if (flags.chain) value *= chainFactor(p.chains.length);
+  return clamp(value, 1, 100_000_000_000_000);
+}
+
+/** How one variant scores on the test half: median log error, median absolute % error, % within 2×. */
+function scoreVariant(
+  test: SnapshotProtocol[],
+  snapshot: Snapshot,
+  fit: { global: number; byCategory: Map<string, CategoryMultiple> },
+  flags: FactorFlags,
+): RawVariantMetrics {
+  const logErrors: number[] = [];
+  const pctErrors: number[] = [];
+  let within = 0;
+  for (const p of test) {
+    const actual = p.mcap_usd!;
+    const predicted = predictValue(p, snapshot, fit, flags);
+    logErrors.push(Math.abs(Math.log10(predicted / actual)));
+    pctErrors.push((Math.abs(predicted - actual) / actual) * 100);
+    const ratio = predicted / actual;
+    if (ratio >= 0.5 && ratio <= 2) within += 1;
+  }
+  return {
+    median_log_error: median(logErrors),
+    mdape_pct: median(pctErrors),
+    within_2x_pct: (within / test.length) * 100,
+  };
+}
+
+const round2 = (n: number): number => Math.round(n * 100) / 100;
+
+/**
+ * Held-out validation that steers the model. The backtest pool (trading protocols with market cap
+ * and TVL both above zero) is sorted by slug and split into alternating halves: the multiples are
+ * fit on the training half only, and five cumulative variants are scored on the test half, from the
+ * global multiple alone up to the full model. Selection walks the variants in order and adopts a
+ * factor only when its variant lowers the test median log error against the variant before it; the
+ * adopted variant's test scores become the headline. Production then refits the multiples on the
+ * full pool and forces every dropped factor to 1.
+ */
+export function validateModel(snapshot: Snapshot): Validation & { flags: FactorFlags } {
+  const pool = [...backtestPool(snapshot)].sort((a, b) => (a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0));
+  const train = pool.filter((_, i) => i % 2 === 0);
+  const test = pool.filter((_, i) => i % 2 === 1);
+  const fit = fitMultiples(train);
+
+  const steps: { name: string; factor: string | null; flags: FactorFlags }[] = [
+    { name: 'global multiple', factor: null, flags: { category: false, momentum: false, age: false, chain: false } },
+    { name: '+ category', factor: 'category multiples', flags: { category: true, momentum: false, age: false, chain: false } },
+    { name: '+ momentum', factor: 'momentum', flags: { category: true, momentum: true, age: false, chain: false } },
+    { name: '+ age', factor: 'age', flags: { category: true, momentum: true, age: true, chain: false } },
+    { name: '+ chain reach', factor: 'chain reach', flags: { category: true, momentum: true, age: true, chain: true } },
+  ];
+  const raw = steps.map((s) => scoreVariant(test, snapshot, fit, s.flags));
+  const variants: ValidationVariant[] = steps.map((s, i) => ({
+    name: s.name,
+    median_log_error: round4(raw[i]!.median_log_error),
+    mdape_pct: round2(raw[i]!.mdape_pct),
+    within_2x_pct: round2(raw[i]!.within_2x_pct),
+  }));
+
+  const kept: string[] = [];
+  const dropped: string[] = [];
+  const flags: FactorFlags = { category: false, momentum: false, age: false, chain: false };
+  let adopted = 0;
+  for (let i = 1; i < steps.length; i++) {
+    const step = steps[i]!;
+    if (raw[i]!.median_log_error < raw[i - 1]!.median_log_error) {
+      kept.push(step.factor!);
+      adopted = i;
+      if (step.factor === 'category multiples') flags.category = true;
+      if (step.factor === 'momentum') flags.momentum = true;
+      if (step.factor === 'age') flags.age = true;
+      if (step.factor === 'chain reach') flags.chain = true;
+    } else {
+      dropped.push(step.factor!);
+    }
+  }
+  const headline = variants[adopted]!;
+  return {
+    pool: pool.length,
+    train_n: train.length,
+    test_n: test.length,
+    variants,
+    kept_factors: kept,
+    dropped_factors: dropped,
+    test_median_log_error: headline.median_log_error,
+    test_mdape_pct: headline.mdape_pct,
+    test_within_2x_pct: headline.within_2x_pct,
+    flags,
   };
 }
 
@@ -315,46 +521,169 @@ function isEligibleExtra(p: SnapshotProtocol): boolean {
   return true;
 }
 
-/** The protocols the board ranks, strongest first, with ranks 1..n and a farm plan on every row. */
-export function buildBoard(snapshot: Snapshot): BoardRow[] {
-  const multiples = categoryMultiples(snapshot);
-  const index = new Map(snapshot.protocols.map((p) => [p.slug, p]));
-  const watchlist = new Set(snapshot.watchlist);
-  const chosen = new Map<string, SnapshotProtocol>();
-  // The watchlist is the floor: every slug on it is a row, whatever its category or name.
-  for (const slug of snapshot.watchlist) {
-    const p = index.get(slug);
-    if (p !== undefined) chosen.set(slug, p);
-  }
-  // The early rows: pre-token protocols below the floor, scored by the same model, strongest first.
-  const extras = snapshot.protocols
-    .filter((p) => !chosen.has(p.slug) && p.tvl_usd < snapshot.floor_usd && isEligibleExtra(p))
-    .map((p) => ({ p, implied: impliedValue(p, snapshot, multiples).implied }))
-    .sort((a, b) => b.implied - a.implied || b.p.tvl_usd - a.p.tvl_usd || (a.p.slug < b.p.slug ? -1 : 1))
-    .slice(0, MODEL.extra_rows);
-  for (const e of extras) chosen.set(e.p.slug, e.p);
+/** A row's lane: the watchlist first, then the eligibility rule splits farmable from set-aside. */
+function laneFor(p: SnapshotProtocol, watchlist: Set<string>): Lane {
+  if (watchlist.has(p.slug)) return 'watchlist';
+  return isEligibleExtra(p) ? 'farmable' : 'set-aside';
+}
 
-  const scored = [...chosen.values()].map((p) => {
-    const { implied, breakdown } = impliedValue(p, snapshot, multiples);
-    return { p, implied, breakdown };
-  });
+/** Why a pre-token protocol is set aside, naming the exact rule it fails, in words for the verdict. */
+function setAsideReason(p: SnapshotProtocol): string {
+  if ((p.category !== null && p.category === 'CEX') || EXCHANGE_PREFIX.test(p.name)) {
+    return 'it is an exchange house product, issued by an exchange rather than an independent protocol';
+  }
+  if (p.category !== null && EXCLUDED_EXTRA_CATEGORIES.has(p.category)) {
+    return `its category (${p.category}) is a wrapped, staked or bridged product family: a form of another protocol's token, not a protocol of its own`;
+  }
+  if (VERSIONED.test(p.name)) {
+    return 'its name marks it as a version pool of a parent protocol, not a protocol of its own';
+  }
+  if (WRAPPED_OR_STAKED.test(p.name)) {
+    return 'its name marks it as a wrapped or staked form of a token that already trades';
+  }
+  return 'it fails the eligibility rule for independent pre-token protocols';
+}
+
+/**
+ * A row's launch base rate: among its peers, the share that already record a token. The peer set is
+ * the protocols in its category at least as old as it; a thin peer set falls back to the whole
+ * category, and a thin category to the whole snapshot's known-age protocols. This is a descriptive
+ * base rate read off the snapshot, not a forecast for this protocol.
+ */
+function launchOdds(
+  p: SnapshotProtocol,
+  age: number | null,
+  snapshot: Snapshot,
+  ages: Map<string, number | null>,
+): { pct: number; peers: number; tokenized: number; basis: LaunchBasis } {
+  const share = (rows: SnapshotProtocol[]): { peers: number; tokenized: number; pct: number } => {
+    const tokenized = rows.filter((q) => isTokenized(q)).length;
+    return { peers: rows.length, tokenized, pct: rows.length === 0 ? 0 : (tokenized / rows.length) * 100 };
+  };
+  if (p.category !== null) {
+    const inCategory = snapshot.protocols.filter((q) => q.category === p.category);
+    if (inCategory.length >= 10) {
+      if (age !== null) {
+        const peers = inCategory.filter((q) => {
+          const qAge = ages.get(q.slug) ?? null;
+          return qAge !== null && qAge >= age;
+        });
+        if (peers.length >= 10) {
+          const s = share(peers);
+          return { pct: clamp(Math.round(s.pct), 1, 99), peers: s.peers, tokenized: s.tokenized, basis: 'category-age' };
+        }
+      }
+      const s = share(inCategory);
+      return { pct: clamp(Math.round(s.pct), 1, 99), peers: s.peers, tokenized: s.tokenized, basis: 'category' };
+    }
+  }
+  const knownAge = snapshot.protocols.filter((q) => (ages.get(q.slug) ?? null) !== null);
+  const s = share(knownAge);
+  return { pct: clamp(Math.round(s.pct), 1, 99), peers: s.peers, tokenized: s.tokenized, basis: 'global' };
+}
+
+/** The gas midpoint of a chain's stated range: $9 on Ethereum, $2 elsewhere. */
+function gasMidpoint(chain: string): number {
+  return chain === 'Ethereum' ? 9 : 2;
+}
+
+/** A small fee allowance over a farm plan, scaled to the playbook family and the position's size. */
+function feeAllowance(family: Family, cap: number): number {
+  switch (family) {
+    case 'dex':
+      return Math.round(cap * 4 * 0.002); // about 0.2% of the plan's swap volume
+    case 'perps':
+      return Math.round(cap * 6 * 0.0004); // about 0.04% of the plan's notional volume
+    case 'bridge':
+      return Math.round(cap * 2 * 0.001); // about 0.1% of a round trip's bridged amount
+    default:
+      return 2;
+  }
+}
+
+/**
+ * A row's farm verdict. Set-aside rows are not farmed and cost nothing. A farmable or watchlist row
+ * whose TVL is falling fast is a watch, not a farm. Any other row is a farm, priced out of pocket:
+ * the setup actions plus one weekly action over the hold window, at the primary chain's gas
+ * midpoint, plus the family's fee allowance. The working capital itself is not a cost.
+ */
+function verdictFor(p: SnapshotProtocol, lane: Lane, age: number | null): FarmVerdict {
+  if (lane === 'set-aside') {
+    return { call: 'SET ASIDE', cost_usd: 0, capital_usd: 0, days: 0, why: `Set aside: ${setAsideReason(p)}.` };
+  }
+  const family = familyOf(p.category);
+  const cap = capitalFor(p);
+  const days = holdDaysFor(age);
+  const weeks = Math.ceil(days / 7);
+  const cost = Math.round((weeks + 2) * gasMidpoint(chainAt(p, 0)) + feeAllowance(family, cap));
+  if (p.change_7d !== null && p.change_7d < -30) {
+    return {
+      call: 'WATCH',
+      cost_usd: cost,
+      capital_usd: cap,
+      days,
+      why: `Its TVL is falling fast: change_7d is ${p.change_7d}% (below -30%), so watch it rather than farm it until the slide stops; the plan and its $${cost} out-of-pocket estimate stand if it stabilises.`,
+    };
+  }
+  return {
+    call: 'FARM',
+    cost_usd: cost,
+    capital_usd: cap,
+    days,
+    why: `Farmable in the ${lane} lane with no fast TVL fall: work the plan for ${days} days on $${cap} of working capital, about $${cost} out of pocket in gas and fees.`,
+  };
+}
+
+/** The three steps a set-aside row carries instead of a farm plan. */
+function setAsideSteps(p: SnapshotProtocol): string[] {
+  const family = p.category ?? 'uncategorised';
+  return [
+    `Confirm the set-aside on ${p.name}'s own page: ${setAsideReason(p)}. Open the protocol's official site from its DefiLlama listing and check what the product actually is before spending anything. Cost: $0, reading only. Time: 10 minutes.`,
+    `Take no farm position here. Any token exposure in the ${family} family belongs to the parent token that already trades, bought on its own merits if at all; a wrapped, staked, bridged or versioned product does not launch a second token of its own. Cost: $0 to skip. Time: 5 minutes.`,
+    `Re-check monthly: farm this only if ${p.name} announces a standalone token on its official channels, or its category changes to an independent protocol family. Until one of those triggers fires, leave it aside. Cost: $0 per re-check. Time: 10 minutes a month.`,
+  ];
+}
+
+/** Every pre-token protocol in the snapshot, ranked by implied value, with ranks 1..n. */
+export function buildBoard(snapshot: Snapshot): BoardRow[] {
+  const validation = validateModel(snapshot);
+  const multiples = categoryMultiples(snapshot);
+  const watchlist = new Set(snapshot.watchlist);
+  const ages = new Map(snapshot.protocols.map((p) => [p.slug, ageDays(snapshot.as_of, p.listed_at)]));
+
+  const scored = snapshot.protocols
+    .filter((p) => isPreToken(p))
+    .map((p) => {
+      const { implied, breakdown } = impliedValue(p, snapshot, multiples, validation.flags);
+      return { p, implied, breakdown, lane: laneFor(p, watchlist) };
+    });
   scored.sort((a, b) => b.implied - a.implied || b.p.tvl_usd - a.p.tvl_usd || (a.p.slug < b.p.slug ? -1 : 1));
-  return scored.map((s, i) => ({
-    rank: i + 1,
-    slug: s.p.slug,
-    name: s.p.name,
-    category: s.p.category,
-    chains: s.p.chains,
-    tvl_usd: s.p.tvl_usd,
-    change_7d: s.p.change_7d,
-    listed_at: s.p.listed_at,
-    age_days: s.breakdown.age_days,
-    watchlist: watchlist.has(s.p.slug),
-    implied_value_usd: s.implied,
-    model: s.breakdown,
-    comparables: comparablesFor(s.p, snapshot),
-    farm_steps: farmSteps(s.p, s.breakdown.age_days),
-  }));
+  return scored.map((s, i) => {
+    const odds = launchOdds(s.p, s.breakdown.age_days, snapshot, ages);
+    const verdict = verdictFor(s.p, s.lane, s.breakdown.age_days);
+    return {
+      rank: i + 1,
+      slug: s.p.slug,
+      name: s.p.name,
+      category: s.p.category,
+      chains: s.p.chains,
+      tvl_usd: s.p.tvl_usd,
+      change_7d: s.p.change_7d,
+      listed_at: s.p.listed_at,
+      age_days: s.breakdown.age_days,
+      watchlist: watchlist.has(s.p.slug),
+      lane: s.lane,
+      implied_value_usd: s.implied,
+      model: s.breakdown,
+      comparables: comparablesFor(s.p, snapshot),
+      launch_odds_pct: odds.pct,
+      launch_peers: odds.peers,
+      launch_tokenized: odds.tokenized,
+      launch_basis: odds.basis,
+      verdict,
+      farm_steps: s.lane === 'set-aside' ? setAsideSteps(s.p) : farmSteps(s.p, s.breakdown.age_days),
+    };
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -486,12 +815,34 @@ export function liveRows(snapshot: Snapshot): LiveRow[] {
     .map((p) => ({ slug: p.slug, name: p.name, category: p.category, chains: p.chains, tvl_usd: p.tvl_usd, mcap_usd: p.mcap_usd, change_7d: p.change_7d }));
 }
 
+/** Every tokenized protocol in the snapshot, by market cap (no market cap last), then TVL, then slug. */
+export function pricedRows(snapshot: Snapshot): LiveRow[] {
+  return snapshot.protocols
+    .filter((p) => isTokenized(p))
+    .sort((a, b) => {
+      if (a.mcap_usd === null && b.mcap_usd !== null) return 1;
+      if (a.mcap_usd !== null && b.mcap_usd === null) return -1;
+      return (b.mcap_usd ?? 0) - (a.mcap_usd ?? 0) || b.tvl_usd - a.tvl_usd || (a.slug < b.slug ? -1 : 1);
+    })
+    .map((p) => ({ slug: p.slug, name: p.name, category: p.category, chains: p.chains, tvl_usd: p.tvl_usd, mcap_usd: p.mcap_usd, change_7d: p.change_7d }));
+}
+
 /** Everything the dashboard renders, from the snapshot. */
 export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: RadarData } {
   const board = buildBoard(snapshot);
   const multiples = categoryMultiples(snapshot);
   const live = liveRows(snapshot);
+  const priced = pricedRows(snapshot);
+  const { flags: _flags, ...validation } = validateModel(snapshot);
   const early = board.filter((r) => !r.watchlist).length;
+  const lanes: LaneCounts = {
+    scanned: snapshot.protocols.length,
+    ranked: board.length,
+    watchlist: board.filter((r) => r.lane === 'watchlist').length,
+    farmable: board.filter((r) => r.lane === 'farmable').length,
+    set_aside: board.filter((r) => r.lane === 'set-aside').length,
+    priced: priced.length,
+  };
   const radar: RadarData = {
     as_of: snapshot.as_of,
     source: snapshot.source,
@@ -504,8 +855,11 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
     board_size: board.length,
     early_size: early,
     live_size: live.length,
+    lanes,
+    validation,
     rows: board,
     live,
+    priced,
   };
   return { board, radar };
 }

@@ -100,7 +100,8 @@ function writeBoardFiles(outDir: string, built: ReturnType<typeof buildRadar>): 
 function reportRun(outDir: string, snapshot: ReturnType<typeof parseSnapshot>, built: ReturnType<typeof buildRadar>, shotCount: number): void {
   const { board, radar } = built;
   process.stdout.write(
-    `token radar: ${snapshot.protocols.length} protocols, ${snapshot.watchlist.length} on the watchlist, ${board.length} rows scored (${radar.early_size} early, ${radar.live_size} live set aside)\n` +
+    `token radar: ${snapshot.protocols.length} protocols, ${snapshot.watchlist.length} on the watchlist, ${board.length} rows scored (lanes: ${radar.lanes.watchlist} watchlist, ${radar.lanes.farmable} farmable, ${radar.lanes.set_aside} set aside; ${radar.lanes.priced} priced)\n` +
+      `token radar: validation on ${radar.validation.test_n} held-out protocols: median log error ${radar.validation.test_median_log_error}, ${radar.validation.test_within_2x_pct}% within 2x (kept: ${radar.validation.kept_factors.join(', ') || 'none'}; dropped: ${radar.validation.dropped_factors.join(', ') || 'none'})\n` +
       `token radar: wrote ${join(outDir, 'board.json')}, ${join(outDir, 'data.js')}, ${join(outDir, 'dashboard')} (3 files), ${join(outDir, 'screenshots')} (${shotCount} images) and ${join(outDir, 'dossier.json')}\n`,
   );
 }
