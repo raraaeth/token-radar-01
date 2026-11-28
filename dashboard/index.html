@@ -11,15 +11,26 @@
   <div class="brand"><span class="rings"></span><h1>PRETOKEN RADAR</h1></div>
   <p class="tag">Protocols that record no token yet, ranked by what a token would be worth if their record stayed as it is — and how to farm each one before it issues.</p>
   <p class="meta" id="meta">Loading the board…</p>
+  <div class="kpis" id="kpis"></div>
 </header>
+
+<section class="integrity" id="integrity">
+  <h2>Held-out validation — the model had to earn its factors</h2>
+  <p class="prose" id="integrity-body">Loading validation…</p>
+</section>
 
 <section class="panel" id="model-panel">
   <h2>How every row is priced</h2>
-  <p class="prose">The snapshot's trading protocols give the market's own answer to what a dollar of TVL is worth as token value: their market-cap / TVL ratio. The model takes the <strong>median ratio inside each category</strong> (a category with fewer than 4 trading members uses the whole-snapshot median instead), and prices a pre-token protocol at <strong>TVL × its category multiple</strong>. Three bounded adjustments follow, each from the row's own figures: a momentum factor from the 7-day TVL change (clamped to −30%…+60%, divided by 200, so one wild week cannot dominate), a track-record factor that grows logarithmically with the days run with no token (up to +30% at five years), and a reach factor of +2% per extra chain (capped at +20%). No protocol's name is an input. Open any row to see its full breakdown and the trading comparables behind its multiple.</p>
+  <p class="prose">The snapshot's trading protocols give the market's own answer to what a dollar of TVL is worth as token value: their market-cap / TVL ratio. The shipped model prices every pre-token protocol at <strong>TVL × the global median multiple</strong> of the snapshot's trading protocols, times one bounded adjustment: a <strong>momentum factor</strong> from the 7-day TVL change (clamped to −30%…+60%, divided by 200, so one wild week cannot dominate). Richer variants — category multiples, a track-record (age) factor and a chain-reach factor — were each tested out-of-sample on protocols the fit never saw, and each was <strong>rejected</strong>: none of them beat the simpler model on unseen protocols, so they are not applied and stand at 1.00 in every row's breakdown. No protocol's name is an input. Open any row to see its full breakdown and the trading comparables behind it.</p>
+  <h3 class="subh">Held-out scores by variant (test half, never fitted on)</h3>
+  <div id="variants"></div>
+  <h3 class="subh">Category multiples — reference data, tested and not adopted</h3>
+  <p class="prose small">These per-category medians are shown for reference only. The validation tested pricing with them and did not adopt them; no row on this board is priced with a category multiple.</p>
   <div id="multiples"></div>
 </section>
 
 <section class="panel" id="board-panel">
+  <div class="lanes" id="lanes" role="tablist"></div>
   <div class="controls">
     <label class="ctl grow">Search<input id="q" type="search" placeholder="Protocol name or slug…"></label>
     <label class="ctl">Category<select id="f-cat"><option value="">All categories</option></select></label>
@@ -28,37 +39,37 @@
       <option value="0">Any TVL</option><option value="50000000">$50M+</option><option value="100000000">$100M+</option>
       <option value="250000000">$250M+</option><option value="1000000000">$1B+</option>
     </select></label>
-    <label class="ctl check"><input id="f-watch" type="checkbox"> Watchlist only</label>
     <span class="count" id="count"></span>
   </div>
+  <p class="prose small" id="priced-caption" hidden>These protocols already record a token, so they are never ranked. They are the comparables pool the model learned from: their market-cap / TVL ratios are what the global median multiple is the median of.</p>
   <div class="tablewrap">
   <table id="board">
     <thead><tr>
       <th data-sort="rank" class="num sortable">#</th>
       <th data-sort="name" class="sortable">Protocol</th>
       <th data-sort="category" class="sortable">Category</th>
-      <th>Chains</th>
       <th data-sort="tvl" class="num sortable">TVL</th>
       <th data-sort="change" class="num sortable">7d %</th>
-      <th data-sort="multiple" class="num sortable">Mkt ×</th>
+      <th data-sort="odds" class="num sortable">Launch odds</th>
+      <th>Verdict</th>
       <th data-sort="implied" class="num sortable">Implied value</th>
     </tr></thead>
     <tbody id="rows"></tbody>
   </table>
+  <table id="priced-table" hidden>
+    <thead><tr>
+      <th>Protocol</th><th>Category</th><th class="num">TVL</th><th class="num">Market cap</th><th class="num">Mkt ×</th><th class="num">7d %</th>
+    </tr></thead>
+    <tbody id="priced-rows"></tbody>
+  </table>
   </div>
-  <p class="hint">Click a row for its model breakdown, its trading comparables and its farm plan. <span class="wl-badge">WL</span> marks the snapshot's watchlist: every one of its protocols is on this board.</p>
+  <p class="hint">Click a ranked row for its verdict, model breakdown, launch odds, trading comparables and farm plan. <span class="wl-badge">WL</span> marks the snapshot's watchlist.</p>
 </section>
 
 <aside id="detail" hidden></aside>
 
-<section class="panel" id="live-panel">
-  <h2>Already trading — the reference set</h2>
-  <p class="prose">These protocols already have a token, so the board never ranks them: it learns from them. Their market-cap / TVL ratios are the comparables each category's multiple is the median of.</p>
-  <div id="live"></div>
-</section>
-
 <footer>
-  <p>Implied value is this board's own model claim, derived only from the sealed snapshot's figures; it is not a prediction that a token will be issued. Farm plans are starting points, not financial advice.</p>
+  <p>Implied value is this board's own model claim, derived only from the sealed snapshot's figures; it is not a prediction that a token will be issued. Launch odds are a base rate read off the snapshot, not a prediction. Farm plans are starting points, not financial advice.</p>
 </footer>
 
 <script src="../data.js"></script>
